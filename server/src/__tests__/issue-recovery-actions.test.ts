@@ -719,6 +719,107 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(res.body.error).toBe("Recovery action not found");
   });
 
+  it("persists a terminalResult submitted to the issue-scoped resolve route as a run-attributed comment", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    await db
+      .update(issues)
+      .set({ status: "blocked", assigneeAgentId: null, assigneeUserId: "board-user" })
+      .where(eq(issues.id, sourceIssueId));
+    const recoveryActionSvc = issueRecoveryActionService(db);
+    const action = await recoveryActionSvc.upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "issue_graph_liveness",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "issue_graph_liveness",
+      fingerprint: "graph-liveness:terminal-issue-scoped",
+      evidence: { latestIssueStatus: "blocked" },
+      nextAction: "Restore a live execution path.",
+      wakePolicy: { type: "manual" },
+    });
+    const runId = randomUUID();
+    await seedHeartbeatRun({ companyId, agentId: managerId, runId, issueId: sourceIssueId });
+    const app = createApp({ type: "agent", agentId: managerId, companyId, runId, source: "agent_jwt" });
+
+    const resolved = await request(app)
+      .post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`)
+      .send({
+        actionId: action.id,
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Owner verified the work is complete.",
+        terminalResult: {
+          summary: "resolved-and-shipped",
+          workCompleted: "closed the recovery loop",
+          nextAction: "none",
+        },
+      })
+      .expect(200);
+
+    expect(resolved.body.terminalResultPersisted).toBe(true);
+    expect(resolved.body.terminalResultCommentId).toBeTruthy();
+
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId));
+    const contract = comments.find((comment) =>
+      comment.body.includes("RESULT-CONTRACT:standard-v1 terminal output"),
+    );
+    expect(contract).toBeTruthy();
+    expect(contract?.id).toBe(resolved.body.terminalResultCommentId);
+    expect(contract?.authorAgentId).toBe(managerId);
+    expect(contract?.authorType).toBe("agent");
+    expect(contract?.createdByRunId).toBe(runId);
+    expect(contract?.body).toContain("**Summary:** resolved-and-shipped");
+    expect(contract?.body).toContain("**Work completed:** closed the recovery loop");
+  });
+
+  it("persists a terminalResult submitted to the /recovery-actions/:id/resolve alias", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    await db
+      .update(issues)
+      .set({ status: "blocked", assigneeAgentId: null, assigneeUserId: "board-user" })
+      .where(eq(issues.id, sourceIssueId));
+    const recoveryActionSvc = issueRecoveryActionService(db);
+    const action = await recoveryActionSvc.upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "issue_graph_liveness",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "issue_graph_liveness",
+      fingerprint: "graph-liveness:terminal-alias",
+      evidence: { latestIssueStatus: "blocked" },
+      nextAction: "Restore a live execution path.",
+      wakePolicy: { type: "manual" },
+    });
+    const runId = randomUUID();
+    await seedHeartbeatRun({ companyId, agentId: managerId, runId, issueId: sourceIssueId });
+    const app = createApp({ type: "agent", agentId: managerId, companyId, runId, source: "agent_jwt" });
+
+    // The alias carries the recovery action id in the path and omits actionId from the body.
+    const resolved = await request(app)
+      .post(`/api/recovery-actions/${action.id}/resolve`)
+      .send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Resolved through the tolerant alias.",
+        terminalResult: { summary: "alias-shipped", nextAction: "hold" },
+      })
+      .expect(200);
+
+    expect(resolved.body.terminalResultPersisted).toBe(true);
+
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId));
+    const contract = comments.find((comment) =>
+      comment.body.includes("RESULT-CONTRACT:standard-v1 terminal output"),
+    );
+    expect(contract).toBeTruthy();
+    expect(contract?.id).toBe(resolved.body.terminalResultCommentId);
+    expect(contract?.createdByRunId).toBe(runId);
+    expect(contract?.body).toContain("**Summary:** alias-shipped");
+    expect(contract?.body).toContain("**Next action:** hold");
+  });
+
   it("resolves an active recovery action by returning the source issue to todo", async () => {
     const { companyId, managerId, sourceIssueId } = await seedCompany();
     await db

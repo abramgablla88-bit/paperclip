@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Router, type Request, type Response } from "express";
+import { Router, type Request, type Response, type NextFunction } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray } from "drizzle-orm";
@@ -2010,6 +2010,113 @@ class AutoApprovalIssueMissingError extends Error {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Terminal-result contract persistence
+//
+// Agents submit a `terminalResult` object through issue-lifecycle endpoints to
+// record the canonical outcome of their work. We must never accept-and-discard
+// it: it is persisted as an issue comment so Mission Control's existing
+// exact-linkage extraction (issue comments + created_by_run_id) attributes and
+// stores it canonically. The value is captured before schema validation strips
+// unknown fields, then written as a comment after the lifecycle mutation
+// commits.
+// ---------------------------------------------------------------------------
+const TERMINAL_RESULT_CONTRACT_TITLE = "RESULT-CONTRACT:standard-v1 terminal output";
+const TERMINAL_RESULT_MAX_BYTES = 16 * 1024;
+const TERMINAL_RESULT_TRUNCATION_NOTE = "\n\n_(terminal result truncated: exceeded 16KB)_";
+const TERMINAL_RESULT_IDEMPOTENCY_SCAN = 25;
+
+const TERMINAL_RESULT_FIELD_LABELS: Record<string, string> = {
+  summary: "Summary",
+  workCompleted: "Work completed",
+  importantMetrics: "Important metrics",
+  recordsOrArtifacts: "Records or artifacts",
+  blockers: "Blockers",
+  approvalNeeded: "Approval needed",
+  nextAction: "Next action",
+};
+const TERMINAL_RESULT_FIELD_ORDER = Object.keys(TERMINAL_RESULT_FIELD_LABELS);
+
+// Per-request stash for the captured terminalResult, keyed by the request object
+// so it survives across the capture middleware, validation, and the handler.
+const capturedTerminalResults = new WeakMap<Request, Record<string, unknown>>();
+
+function renderTerminalResultValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => (typeof item === "string" ? `- ${item.trim()}` : `- ${JSON.stringify(item)}`))
+      .join("\n");
+  }
+  return "```json\n" + JSON.stringify(value, null, 2) + "\n```";
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  return text.slice(0, lo);
+}
+
+// Serialize a terminalResult object into a readable, agent-contract-style
+// markdown body. Known fields render first in a stable order; any additional
+// keys follow so nothing is silently dropped. The body is capped defensively.
+function serializeTerminalResult(terminalResult: Record<string, unknown>): string {
+  const lines: string[] = [`**${TERMINAL_RESULT_CONTRACT_TITLE}**`, ""];
+  const seen = new Set<string>();
+  const emit = (key: string) => {
+    if (seen.has(key) || !(key in terminalResult)) return;
+    seen.add(key);
+    const rendered = renderTerminalResultValue(terminalResult[key]);
+    if (rendered === "") return;
+    const label = TERMINAL_RESULT_FIELD_LABELS[key] ?? key;
+    lines.push(rendered.includes("\n") ? `**${label}:**\n${rendered}` : `**${label}:** ${rendered}`);
+  };
+  for (const key of TERMINAL_RESULT_FIELD_ORDER) emit(key);
+  for (const key of Object.keys(terminalResult)) emit(key);
+  let body = lines.join("\n");
+  if (Buffer.byteLength(body, "utf8") > TERMINAL_RESULT_MAX_BYTES) {
+    const budget = TERMINAL_RESULT_MAX_BYTES - Buffer.byteLength(TERMINAL_RESULT_TRUNCATION_NOTE, "utf8");
+    body = truncateUtf8(body, budget) + TERMINAL_RESULT_TRUNCATION_NOTE;
+  }
+  return body;
+}
+
+// Express middleware: capture `terminalResult` from the request body before
+// validation runs, then remove it so both non-strict (stripping) and strict
+// (rejecting) lifecycle schemas accept the request unchanged.
+function captureTerminalResult(req: Request, _res: Response, next: NextFunction) {
+  const body = req.body;
+  if (body && typeof body === "object" && !Array.isArray(body) && "terminalResult" in body) {
+    const value = (body as Record<string, unknown>).terminalResult;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      capturedTerminalResults.set(req, value as Record<string, unknown>);
+      logger.info(
+        { issueId: req.params.id },
+        "issue lifecycle request carried terminalResult; capturing for canonical persistence",
+      );
+    }
+    delete (body as Record<string, unknown>).terminalResult;
+  }
+  next();
+}
+
+function readCapturedTerminalResult(req: Request): Record<string, unknown> | null {
+  const value = capturedTerminalResults.get(req);
+  if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0) {
+    return value;
+  }
+  return null;
+}
+
 export function issueRoutes(
   db: Db,
   storage: StorageService,
@@ -2100,6 +2207,76 @@ export function issueRoutes(
     actor: ReturnType<typeof getActorInfo>,
   ) {
     return resolveActorSourceTrustForIssue({ db, issue, actor });
+  }
+
+  // Persist a captured `terminalResult` as an issue comment once the lifecycle
+  // mutation has committed. Authorship mirrors the standard comment path: an
+  // agent actor carries its `run_id` (created_by_run_id) and agent authorship;
+  // board/user actors author it as a user comment. Never throws — a failed
+  // insert reports `{ persisted: false }` so the lifecycle mutation still
+  // succeeds. Idempotent against an identical existing comment body.
+  async function persistCapturedTerminalResult(input: {
+    req: Request;
+    issue: { id: string; companyId: string; projectId?: string | null; executionPolicy?: unknown };
+    actor: ReturnType<typeof getActorInfo>;
+  }): Promise<{ persisted: boolean; commentId: string | null } | null> {
+    const captured = readCapturedTerminalResult(input.req);
+    if (!captured) return null;
+    const serialized = serializeTerminalResult(captured);
+    try {
+      // Idempotency: do not create a duplicate if an identical terminal-result
+      // comment already exists on this issue.
+      try {
+        const recent = await svc.listComments(input.issue.id, {
+          order: "desc",
+          limit: TERMINAL_RESULT_IDEMPOTENCY_SCAN,
+        });
+        if (Array.isArray(recent)) {
+          const existing = recent.find(
+            (comment) => comment && typeof comment.body === "string" && comment.body === serialized,
+          );
+          if (existing) return { persisted: true, commentId: existing.id };
+        }
+      } catch (err) {
+        logger.warn(
+          { err, issueId: input.issue.id },
+          "terminalResult idempotency scan failed; proceeding to insert",
+        );
+      }
+
+      const comment = await svc.addComment(
+        input.issue.id,
+        serialized,
+        {
+          agentId: input.actor.agentId ?? undefined,
+          userId: input.actor.actorType === "user" ? input.actor.actorId : undefined,
+          runId: input.actor.runId,
+        },
+        {
+          sourceTrust: await sourceTrustForActorWrite(input.issue, input.actor),
+        },
+      );
+
+      // Best-effort post-processing; the comment is already persisted, so these
+      // must never flip the persisted outcome.
+      try {
+        await issueReferencesSvc.syncComment(comment.id);
+        await externalObjectsSvc.syncCommentSafely(comment.id);
+      } catch (err) {
+        logger.warn(
+          { err, commentId: comment.id },
+          "post-persist sync for terminalResult comment failed",
+        );
+      }
+
+      return { persisted: true, commentId: comment.id };
+    } catch (err) {
+      logger.warn(
+        { err, issueId: input.issue.id },
+        "failed to persist terminalResult as issue comment",
+      );
+      return { persisted: false, commentId: null };
+    }
   }
 
   function hasExplicitIssueWorkspaceCreateSelection(input: Record<string, unknown>) {
@@ -4985,17 +5162,28 @@ export function issueRoutes(
         ));
     }
 
-    res.json({
+    const terminalResultOutcome = await persistCapturedTerminalResult({
+      req,
+      issue: result.issue,
+      actor,
+    });
+    const resolveResponse: Record<string, unknown> = {
       issue: {
         ...result.issue,
         activeRecoveryAction: null,
       },
       recoveryAction: result.recoveryAction,
-    });
+    };
+    if (terminalResultOutcome) {
+      resolveResponse.terminalResultPersisted = terminalResultOutcome.persisted;
+      resolveResponse.terminalResultCommentId = terminalResultOutcome.commentId;
+    }
+    res.json(resolveResponse);
   };
 
   router.post(
     "/issues/:id/recovery-actions/resolve",
+    captureTerminalResult,
     validate(resolveIssueRecoveryActionSchema),
     handleResolveIssueRecoveryAction,
   );
@@ -5005,6 +5193,7 @@ export function issueRoutes(
   // handler with identical validation and authorization semantics.
   router.post(
     "/recovery-actions/:id/resolve",
+    captureTerminalResult,
     validate(resolveIssueRecoveryActionSchema),
     async (req, res) => {
       const recoveryActionId = req.params.id as string;
@@ -8054,26 +8243,26 @@ export function issueRoutes(
     })();
 
     await queueTaskWatchdogEvaluation(issue, actor.runId);
-    res.json({ ...issueResponse, comment });
+    const terminalResultOutcome = await persistCapturedTerminalResult({ req, issue, actor });
+    const issueUpdateResponse: Record<string, unknown> = { ...issueResponse, comment };
+    if (terminalResultOutcome) {
+      issueUpdateResponse.terminalResultPersisted = terminalResultOutcome.persisted;
+      issueUpdateResponse.terminalResultCommentId = terminalResultOutcome.commentId;
+    }
+    res.json(issueUpdateResponse);
   };
 
-  router.patch("/issues/:id", validate(updateIssueRouteSchema), handleIssueUpdate);
+  router.patch("/issues/:id", captureTerminalResult, validate(updateIssueRouteSchema), handleIssueUpdate);
 
   // Tolerant alias for agents that guess `PATCH /issues/:id/status`. It accepts a body with
-  // `status` (+ any other canonical update fields) and an optional `terminalResult`, which is logged
-  // and then dropped by the schema (never persisted). Unknown fields are stripped rather than
-  // strict-rejected, and authorization is identical to the canonical route.
+  // `status` (+ any other canonical update fields) and an optional `terminalResult`. The
+  // terminalResult is captured before validation strips unknown fields and persisted as an issue
+  // comment (see captureTerminalResult / persistCapturedTerminalResult), so it reaches the canonical
+  // terminal-results record instead of being discarded. Authorization is identical to the canonical
+  // route.
   router.patch(
     "/issues/:id/status",
-    (req, _res, next) => {
-      if (req.body && typeof req.body === "object" && "terminalResult" in req.body) {
-        logger.info(
-          { issueId: req.params.id },
-          "issue status alias received terminalResult; ignoring (not persisted)",
-        );
-      }
-      next();
-    },
+    captureTerminalResult,
     validate(updateIssueRouteSchema),
     handleIssueUpdate,
   );

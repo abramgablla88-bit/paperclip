@@ -2063,19 +2063,151 @@ describe("agent issue mutation checkout ownership", () => {
       );
     });
 
-    it("lets the origin assignee finalize via the /status alias and never persists terminalResult", async () => {
+    it("finalizes via the /status alias and persists terminalResult as an attributed comment", async () => {
       mockIssueService.getById.mockResolvedValue(blockedRoutineExecutionIssue());
       mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue(activeManagerRecoveryAction());
+      mockIssueService.addComment.mockResolvedValue({
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        issueId,
+        companyId,
+        body: "terminal",
+      });
 
       const res = await request(await createApp(ownerActor()))
         .patch(`/api/issues/${issueId}/status`)
-        .send({ status: "done", terminalResult: { summary: "shipped", artifacts: ["a"] } });
+        .send({
+          status: "done",
+          terminalResult: { summary: "shipped", workCompleted: "did the thing", nextAction: "none" },
+        });
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockIssueService.update).toHaveBeenCalledTimes(1);
       const updatePatch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, unknown>;
       expect(updatePatch).toMatchObject({ status: "done" });
+      // terminalResult must never reach the update mutation.
       expect(updatePatch).not.toHaveProperty("terminalResult");
+
+      // It is captured and persisted as an issue comment, authored by the agent
+      // and carrying the run id for canonical exact-linkage attribution.
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      const [commentIssueId, commentBody, commentAuthor] = mockIssueService.addComment.mock.calls[0]!;
+      expect(commentIssueId).toBe(issueId);
+      expect(commentBody).toContain("RESULT-CONTRACT:standard-v1 terminal output");
+      expect(commentBody).toContain("**Summary:** shipped");
+      expect(commentBody).toContain("**Work completed:** did the thing");
+      expect(commentBody).toContain("**Next action:** none");
+      expect(commentAuthor).toMatchObject({ agentId: ownerAgentId, runId: ownerRunId });
+      expect((commentAuthor as Record<string, unknown>).userId).toBeUndefined();
+
+      expect(res.body.terminalResultPersisted).toBe(true);
+      expect(res.body.terminalResultCommentId).toBe("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    });
+
+    it("persists terminalResult via the canonical PATCH /issues/:id route", async () => {
+      mockIssueService.getById.mockResolvedValue(blockedRoutineExecutionIssue());
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue(activeManagerRecoveryAction());
+      mockIssueService.addComment.mockResolvedValue({
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        issueId,
+        companyId,
+        body: "terminal",
+      });
+
+      const res = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "done", terminalResult: { summary: "canonical done" } });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const updatePatch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, unknown>;
+      expect(updatePatch).not.toHaveProperty("terminalResult");
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.addComment.mock.calls[0]?.[1]).toContain("**Summary:** canonical done");
+      expect(res.body.terminalResultPersisted).toBe(true);
+      expect(res.body.terminalResultCommentId).toBe("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    });
+
+    it("does not create a duplicate terminalResult comment on resubmission", async () => {
+      mockIssueService.getById.mockResolvedValue(blockedRoutineExecutionIssue());
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue(activeManagerRecoveryAction());
+      mockIssueService.addComment.mockResolvedValue({
+        id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        issueId,
+        companyId,
+        body: "terminal",
+      });
+
+      const terminalResult = { summary: "idempotent", nextAction: "hold" };
+      const first = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}/status`)
+        .send({ status: "done", terminalResult });
+      expect(first.status, JSON.stringify(first.body)).toBe(200);
+      const serializedBody = mockIssueService.addComment.mock.calls[0]?.[1] as string;
+
+      // The identical comment now already exists on the issue.
+      mockIssueService.addComment.mockClear();
+      mockIssueService.listComments.mockResolvedValue([
+        { id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", issueId, companyId, body: serializedBody },
+      ]);
+
+      const second = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}/status`)
+        .send({ status: "done", terminalResult });
+
+      expect(second.status, JSON.stringify(second.body)).toBe(200);
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(second.body.terminalResultPersisted).toBe(true);
+      expect(second.body.terminalResultCommentId).toBe("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+    });
+
+    it("truncates an oversized terminalResult before persisting it", async () => {
+      mockIssueService.getById.mockResolvedValue(blockedRoutineExecutionIssue());
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue(activeManagerRecoveryAction());
+      mockIssueService.addComment.mockResolvedValue({
+        id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        issueId,
+        companyId,
+        body: "terminal",
+      });
+
+      const res = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}/status`)
+        .send({ status: "done", terminalResult: { summary: "x".repeat(64 * 1024) } });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      const body = mockIssueService.addComment.mock.calls[0]?.[1] as string;
+      expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(16 * 1024);
+      expect(body).toContain("terminal result truncated");
+      expect(res.body.terminalResultPersisted).toBe(true);
+    });
+
+    it("still finalizes the issue when terminalResult comment persistence fails", async () => {
+      mockIssueService.getById.mockResolvedValue(blockedRoutineExecutionIssue());
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue(activeManagerRecoveryAction());
+      mockIssueService.addComment.mockRejectedValue(new Error("comment store down"));
+
+      const res = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}/status`)
+        .send({ status: "done", terminalResult: { summary: "will fail to persist" } });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+      expect(res.body.terminalResultPersisted).toBe(false);
+      expect(res.body.terminalResultCommentId).toBeNull();
+    });
+
+    it("creates no terminalResult comment when the field is absent", async () => {
+      mockIssueService.getById.mockResolvedValue(blockedRoutineExecutionIssue());
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue(activeManagerRecoveryAction());
+
+      const res = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}/status`)
+        .send({ status: "done" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(res.body).not.toHaveProperty("terminalResultPersisted");
+      expect(res.body).not.toHaveProperty("terminalResultCommentId");
     });
 
     it("still 403s a different agent finalizing the routine_execution issue on the /status alias", async () => {
