@@ -4825,7 +4825,7 @@ export function issueRoutes(
     });
   });
 
-  router.post("/issues/:id/recovery-actions/resolve", validate(resolveIssueRecoveryActionSchema), async (req, res) => {
+  const handleResolveIssueRecoveryAction = async (req: Request, res: Response) => {
     const id = req.params.id as string;
     const existing = await svc.getById(id);
     if (!existing) {
@@ -4992,7 +4992,34 @@ export function issueRoutes(
       },
       recoveryAction: result.recoveryAction,
     });
-  });
+  };
+
+  router.post(
+    "/issues/:id/recovery-actions/resolve",
+    validate(resolveIssueRecoveryActionSchema),
+    handleResolveIssueRecoveryAction,
+  );
+
+  // Tolerant alias for agents that guess `POST /recovery-actions/:id/resolve`, where `:id` is the
+  // recovery action id. It resolves the action's source issue and delegates to the issue-scoped
+  // handler with identical validation and authorization semantics.
+  router.post(
+    "/recovery-actions/:id/resolve",
+    validate(resolveIssueRecoveryActionSchema),
+    async (req, res) => {
+      const recoveryActionId = req.params.id as string;
+      const action = await recoveryActionsSvc.getById(recoveryActionId);
+      if (!action) {
+        res.status(404).json({ error: "Recovery action not found" });
+        return;
+      }
+      req.params.id = action.sourceIssueId;
+      if (req.body && typeof req.body === "object" && req.body.actionId === undefined) {
+        req.body.actionId = recoveryActionId;
+      }
+      await handleResolveIssueRecoveryAction(req, res);
+    },
+  );
 
   router.get("/issues/:id/work-products", async (req, res) => {
     const id = req.params.id as string;
@@ -6923,7 +6950,7 @@ export function issueRoutes(
     res.json(result);
   });
 
-  router.patch("/issues/:id", validate(updateIssueRouteSchema), async (req, res) => {
+  const handleIssueUpdate = async (req: Request, res: Response) => {
     const id = req.params.id as string;
     const existing = await svc.getById(id);
     if (!existing) {
@@ -8028,7 +8055,28 @@ export function issueRoutes(
 
     await queueTaskWatchdogEvaluation(issue, actor.runId);
     res.json({ ...issueResponse, comment });
-  });
+  };
+
+  router.patch("/issues/:id", validate(updateIssueRouteSchema), handleIssueUpdate);
+
+  // Tolerant alias for agents that guess `PATCH /issues/:id/status`. It accepts a body with
+  // `status` (+ any other canonical update fields) and an optional `terminalResult`, which is logged
+  // and then dropped by the schema (never persisted). Unknown fields are stripped rather than
+  // strict-rejected, and authorization is identical to the canonical route.
+  router.patch(
+    "/issues/:id/status",
+    (req, _res, next) => {
+      if (req.body && typeof req.body === "object" && "terminalResult" in req.body) {
+        logger.info(
+          { issueId: req.params.id },
+          "issue status alias received terminalResult; ignoring (not persisted)",
+        );
+      }
+      next();
+    },
+    validate(updateIssueRouteSchema),
+    handleIssueUpdate,
+  );
 
   router.delete("/issues/:id", async (req, res) => {
     const id = req.params.id as string;
