@@ -666,6 +666,59 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     );
   });
 
+  it("resolves via the /recovery-actions/:id/resolve alias, delegating to the issue-scoped handler", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const recoveryActionSvc = issueRecoveryActionService(db);
+    const action = await recoveryActionSvc.upsertSourceScoped({
+      companyId,
+      sourceIssueId,
+      kind: "missing_disposition",
+      ownerType: "agent",
+      ownerAgentId: managerId,
+      cause: "successful_run_missing_issue_disposition",
+      fingerprint: "missing-disposition:alias",
+      evidence: { sourceRunId: "run-1" },
+      nextAction: "Choose a valid issue disposition.",
+      wakePolicy: { type: "wake_owner" },
+    });
+    const app = createApp();
+
+    // The alias carries the recovery action id in the path and omits actionId from the body.
+    const resolved = await request(app)
+      .post(`/api/recovery-actions/${action.id}/resolve`)
+      .send({
+        outcome: "restored",
+        sourceIssueStatus: "done",
+        resolutionNote: "Resolved through the tolerant alias endpoint.",
+      })
+      .expect(200);
+
+    expect(resolved.body.issue).toMatchObject({
+      id: sourceIssueId,
+      status: "done",
+      activeRecoveryAction: null,
+    });
+    expect(resolved.body.recoveryAction).toMatchObject({
+      id: action.id,
+      status: "resolved",
+      outcome: "restored",
+      resolutionNote: "Resolved through the tolerant alias endpoint.",
+    });
+    expect(await recoveryActionSvc.getActiveForIssue(companyId, sourceIssueId)).toBeNull();
+  });
+
+  it("returns 404 from the /recovery-actions/:id/resolve alias when the action does not exist", async () => {
+    await seedCompany();
+    const app = createApp();
+
+    const res = await request(app)
+      .post(`/api/recovery-actions/${randomUUID()}/resolve`)
+      .send({ outcome: "restored", sourceIssueStatus: "done" })
+      .expect(404);
+
+    expect(res.body.error).toBe("Recovery action not found");
+  });
+
   it("resolves an active recovery action by returning the source issue to todo", async () => {
     const { companyId, managerId, sourceIssueId } = await seedCompany();
     await db

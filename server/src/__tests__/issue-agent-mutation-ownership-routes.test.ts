@@ -2004,4 +2004,120 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
   });
+
+  describe("BEB-1114 routine-execution origin finalization", () => {
+    // The origin assignee is preserved on a missing-disposition escalation, so a blocked
+    // routine_execution issue stays owned by the agent that ran it while a recovery action is open.
+    function blockedRoutineExecutionIssue() {
+      return makeIssue({
+        status: "blocked",
+        assigneeAgentId: ownerAgentId,
+        originKind: "routine_execution",
+      });
+    }
+
+    function activeManagerRecoveryAction() {
+      return {
+        id: recoveryActionId,
+        companyId,
+        sourceIssueId: issueId,
+        recoveryIssueId: null,
+        kind: "missing_disposition",
+        status: "escalated",
+        ownerType: "agent",
+        // Recovery owner is a manager, i.e. a different agent than the origin assignee.
+        ownerAgentId: peerAgentId,
+        ownerUserId: null,
+        previousOwnerAgentId: null,
+        returnOwnerAgentId: null,
+        cause: "successful_run_missing_state",
+        fingerprint: "missing_state:test",
+        evidence: {},
+        nextAction: "Record a disposition on the source issue.",
+        wakePolicy: null,
+        monitorPolicy: null,
+        attemptCount: 1,
+        maxAttempts: 1,
+        timeoutAt: null,
+        lastAttemptAt: null,
+        outcome: null,
+        resolutionNote: null,
+        resolvedAt: null,
+        createdAt: new Date("2026-05-13T17:00:00.000Z"),
+        updatedAt: new Date("2026-05-13T17:00:00.000Z"),
+      };
+    }
+
+    it("lets the origin assignee finalize its blocked routine_execution issue via canonical PATCH", async () => {
+      mockIssueService.getById.mockResolvedValue(blockedRoutineExecutionIssue());
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue(activeManagerRecoveryAction());
+
+      const res = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "done" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId,
+        expect.objectContaining({ status: "done" }),
+      );
+    });
+
+    it("lets the origin assignee finalize via the /status alias and never persists terminalResult", async () => {
+      mockIssueService.getById.mockResolvedValue(blockedRoutineExecutionIssue());
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue(activeManagerRecoveryAction());
+
+      const res = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}/status`)
+        .send({ status: "done", terminalResult: { summary: "shipped", artifacts: ["a"] } });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+      const updatePatch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, unknown>;
+      expect(updatePatch).toMatchObject({ status: "done" });
+      expect(updatePatch).not.toHaveProperty("terminalResult");
+    });
+
+    it("still 403s a different agent finalizing the routine_execution issue on the /status alias", async () => {
+      mockIssueService.getById.mockResolvedValue(blockedRoutineExecutionIssue());
+      mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue(activeManagerRecoveryAction());
+      // A non-origin agent is not granted issue:mutate on this issue.
+      mockAccessService.decide.mockImplementation(async (input: { action: string }) => ({
+        allowed: input.action === "issue:read" || input.action === "company_scope:read",
+        action: input.action,
+        reason: input.action === "issue:read" || input.action === "company_scope:read"
+          ? "allow_explicit_grant"
+          : "deny_missing_grant",
+        explanation: "test",
+      }));
+
+      const res = await request(await createApp(peerActor()))
+        .patch(`/api/issues/${issueId}/status`)
+        .send({ status: "done" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toBe("Issue is outside this actor's authorization boundary");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("still 403s a low-trust boundary denial on the /status alias", async () => {
+      mockIssueService.getById.mockResolvedValue(blockedRoutineExecutionIssue());
+      mockAccessService.decide.mockImplementation(async (input: { action: string }) => ({
+        allowed: input.action === "issue:read" || input.action === "company_scope:read",
+        action: input.action,
+        reason: input.action === "issue:read" || input.action === "company_scope:read"
+          ? "allow_low_trust_boundary"
+          : "deny_low_trust_boundary",
+        explanation: "test low-trust denial",
+      }));
+
+      const res = await request(await createApp(peerActor()))
+        .patch(`/api/issues/${issueId}/status`)
+        .send({ status: "done" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toBe("Issue is outside this actor's authorization boundary");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+  });
 });
