@@ -10,6 +10,8 @@ import {
   issues,
   principalPermissionGrants,
   projects,
+  routineRuns,
+  routines,
 } from "@paperclipai/db";
 import type { AgentApiKeyScope, PermissionKey, PrincipalType, TaskBridgeAgentKeyScope } from "@paperclipai/shared";
 import { LOW_TRUST_REVIEW_PRESET, extractAgentMentionIds, type LowTrustBoundary } from "@paperclipai/shared";
@@ -222,6 +224,8 @@ type IssueAuthorizationRow = {
   executionPolicy: unknown;
   originKind: string | null;
   originId: string | null;
+  originRunId: string | null;
+  createdByAgentId: string | null;
 };
 
 function evaluateAuthorizationPolicyForAssignment(
@@ -694,10 +698,40 @@ export function authorizationService(db: Db) {
         executionPolicy: issues.executionPolicy,
         originKind: issues.originKind,
         originId: issues.originId,
+        originRunId: issues.originRunId,
+        createdByAgentId: issues.createdByAgentId,
       })
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
+  }
+
+  // Defense-in-depth for BEB-1114: a routine-execution issue can be re-owned by a recovery owner
+  // (manager/exec) while it is blocked awaiting a disposition. The origin agent that actually ran the
+  // work must still be able to finalize / comment on its own issue even though it is no longer the
+  // assignee. This grant is only reachable by standard (non-low-trust) agents — low-trust actors are
+  // resolved earlier by decideLowTrustAccess and never reach the standard branch when denied.
+  async function issueOriginBelongsToActor(
+    actorAgentId: string,
+    resource: Extract<AuthorizationResource, { type: "issue" }>,
+  ): Promise<boolean> {
+    const issue = resource.issueId ? await loadIssue(resource.issueId) : null;
+    const originKind = issue?.originKind ?? resource.originKind ?? null;
+    if (originKind !== "routine_execution") return false;
+    const createdByAgentId = issue?.createdByAgentId ?? null;
+    if (createdByAgentId && createdByAgentId === actorAgentId) return true;
+    const originRunId = issue?.originRunId ?? null;
+    if (!originRunId) return false;
+    // originRunId points at the routine_runs row that spawned the issue; the origin run "belongs to"
+    // the actor when the routine that produced it is currently assigned to the actor agent.
+    const routineAssigneeAgentId = await db
+      .select({ assigneeAgentId: routines.assigneeAgentId })
+      .from(routineRuns)
+      .innerJoin(routines, eq(routines.id, routineRuns.routineId))
+      .where(and(eq(routineRuns.id, originRunId), eq(routineRuns.companyId, resource.companyId)))
+      .limit(1)
+      .then((rows) => rows[0]?.assigneeAgentId ?? null);
+    return routineAssigneeAgentId === actorAgentId;
   }
 
   async function loadRunPolicy(runId: string | null | undefined, companyId: string, agentId: string) {
@@ -1579,6 +1613,13 @@ export function authorizationService(db: Db) {
         })
       ) {
         return allowIssueMentionGrant(input.action);
+      }
+      if (resource && await issueOriginBelongsToActor(actorAgentId, resource)) {
+        return allow({
+          action: input.action,
+          reason: "allow_self",
+          explanation: "Allowed because the actor owns the routine execution that created this issue.",
+        });
       }
     }
     if (
