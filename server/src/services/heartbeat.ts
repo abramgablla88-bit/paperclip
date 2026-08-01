@@ -164,6 +164,7 @@ import {
   buildSuccessfulRunHandoffRequiredNotice,
   decideRunLivenessContinuation,
   decideSuccessfulRunHandoff,
+  deriveTerminalContractDisposition,
   findExistingFinishSuccessfulRunHandoffWake,
   findExistingRunLivenessContinuationWake,
   SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY,
@@ -7011,6 +7012,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       budgetBlock,
       pauseHold,
       activeRoutineContinuation,
+      runContractComments,
     ] = await Promise.all([
       issue
         ? db
@@ -7150,6 +7152,25 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           .limit(1)
           .then((rows) => rows[0] ?? null)
         : Promise.resolve(null),
+      // The run's own agent-authored comments, newest first — the source for a
+      // submitted RESULT-CONTRACT terminal disposition (BEB-1114 native
+      // finalization: sandboxed runtimes cannot call lifecycle endpoints).
+      issue
+        ? db
+          .select({ id: issueComments.id, body: issueComments.body })
+          .from(issueComments)
+          .where(
+            and(
+              eq(issueComments.companyId, run.companyId),
+              eq(issueComments.issueId, issue.id),
+              eq(issueComments.createdByRunId, run.id),
+              eq(issueComments.authorAgentId, run.agentId),
+              isNull(issueComments.deletedAt),
+            ),
+          )
+          .orderBy(desc(issueComments.createdAt))
+          .limit(10)
+        : Promise.resolve([] as Array<{ id: string; body: string | null }>),
     ]);
 
     const decision = decideSuccessfulRunHandoff({
@@ -7168,7 +7189,39 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       hasActiveRoutineContinuation: Boolean(activeRoutineContinuation),
       budgetBlocked: Boolean(budgetBlock),
       idempotentWakeExists: Boolean(existingWake),
+      terminalContractDisposition: deriveTerminalContractDisposition(runContractComments ?? []),
     });
+
+    if (decision.kind === "apply_disposition" && issue) {
+      // Apply the agent's submitted terminal disposition server-side and
+      // finalize the linked routine run — no corrective wake, no recovery.
+      try {
+        await issuesSvc.update(issue.id, { status: decision.status });
+        const { routineService } = await import("./routines.js");
+        await routineService(db).syncRunStatusForIssue(issue.id);
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: "system",
+          actorId: "heartbeat",
+          agentId: run.agentId,
+          runId: run.id,
+          action: "issue.terminal_result_disposition_applied",
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            status: decision.status,
+            sourceCommentId: decision.commentId,
+            reason: decision.reason,
+          },
+        });
+      } catch (err) {
+        logger.warn(
+          { err, issueId: issue.id, runId: run.id },
+          "failed to apply terminal-contract disposition; falling back to existing recovery flow",
+        );
+      }
+      return;
+    }
 
     if (decision.kind !== "enqueue" || !issue) return;
 

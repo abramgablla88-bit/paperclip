@@ -83,9 +83,68 @@ export type SuccessfulRunHandoffDecision =
       instruction: string;
     }
   | {
+      kind: "apply_disposition";
+      status: "done" | "in_review";
+      commentId: string;
+      reason: string;
+    }
+  | {
       kind: "skip";
       reason: string;
     };
+
+// ---------------------------------------------------------------------------
+// Terminal-contract disposition (BEB-1114 native finalization)
+//
+// Sandbox-restricted agent runtimes cannot call HTTP lifecycle endpoints, so a
+// run's structured RESULT-CONTRACT comment is the agent's only reliable way to
+// submit its terminal result. When the run's own comment carries a contract we
+// can derive an unambiguous disposition from, the handoff engine APPLIES it
+// server-side instead of demanding a separate status write (which previously
+// produced the "needs a disposition" wake → exhaustion → blocked false
+// failure). Conservative by design: any stated blocker, or an unparseable
+// contract, falls through to the existing corrective-wake flow.
+// ---------------------------------------------------------------------------
+const TERMINAL_CONTRACT_MARKER_RE = /result-contract|structured terminal (result|output)/i;
+const TERMINAL_CONTRACT_SUMMARY_RE = /\*\*\s*summary\s*\*\*\s*:?/i;
+const CONTRACT_FIELD_EMPTY_RE = /^(none|null|n\/a|nil|no(ne)? (known|remaining)?|-|\[\]|\{\})?\.?$/i;
+
+function extractContractField(body: string, field: string): string | null {
+  // Matches "**field:** value" / "**field**: value" and captures until the next
+  // bold field label or the end of the body.
+  const re = new RegExp(
+    String.raw`\*\*\s*${field}\s*\*\*\s*:?\s*([\s\S]*?)(?=\n\s*\*\*[A-Za-z][A-Za-z ]{0,40}\*\*\s*:?|$)`,
+    "i",
+  );
+  const match = body.match(re);
+  if (!match) return null;
+  return match[1].trim();
+}
+
+export function deriveTerminalContractDisposition(
+  comments: Array<{ id: string; body: string | null }>,
+): { status: "done" | "in_review"; commentId: string } | null {
+  for (const comment of comments) {
+    const body = comment.body ?? "";
+    if (!TERMINAL_CONTRACT_MARKER_RE.test(body) && !TERMINAL_CONTRACT_SUMMARY_RE.test(body)) continue;
+    const summary = extractContractField(body, "summary");
+    if (!summary) continue; // marker without a parseable contract — not authoritative
+
+    const blockers = extractContractField(body, "blockers?");
+    if (blockers !== null) {
+      const flattened = blockers.replace(/^[-*]\s*/gm, "").trim();
+      if (flattened && !CONTRACT_FIELD_EMPTY_RE.test(flattened)) {
+        // The contract itself declares a blocker — do not auto-finalize.
+        return null;
+      }
+    }
+
+    const approval = extractContractField(body, "approval\\s*Needed") ?? extractContractField(body, "approvalNeeded");
+    const approvalIsReal = approval !== null && /^(true|yes|required)\b/i.test(approval.trim());
+    return { status: approvalIsReal ? "in_review" : "done", commentId: comment.id };
+  }
+  return null;
+}
 
 function metadataText(value: unknown, fallback = "unknown") {
   const text = typeof value === "string" ? value.trim() : value == null ? "" : String(value).trim();
@@ -353,6 +412,8 @@ export function decideSuccessfulRunHandoff(input: {
   hasActiveRoutineContinuation: boolean;
   budgetBlocked: boolean;
   idempotentWakeExists: boolean;
+  /** Disposition derived from the run's own RESULT-CONTRACT comment, if any. */
+  terminalContractDisposition?: { status: "done" | "in_review"; commentId: string } | null;
 }): SuccessfulRunHandoffDecision {
   const { run, issue, agent } = input;
 
@@ -379,6 +440,17 @@ export function decideSuccessfulRunHandoff(input: {
   }
   if (input.hasActiveRoutineContinuation) {
     return { kind: "skip", reason: "active routine continuation owns the next action" };
+  }
+  if (input.terminalContractDisposition) {
+    // The run already submitted its structured terminal result; apply that
+    // disposition server-side instead of demanding a status write the sandboxed
+    // agent runtime cannot perform (BEB-1114 native finalization).
+    return {
+      kind: "apply_disposition",
+      status: input.terminalContractDisposition.status,
+      commentId: input.terminalContractDisposition.commentId,
+      reason: "run submitted a terminal result contract with no blockers",
+    };
   }
   if (!isProductiveSuccessfulRun(input)) {
     return { kind: "skip", reason: "successful run did not produce handoff-relevant progress" };

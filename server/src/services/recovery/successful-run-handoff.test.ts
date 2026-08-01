@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  deriveTerminalContractDisposition,
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
   SUCCESSFUL_RUN_HANDOFF_EXHAUSTED_NOTICE_BODY,
   SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY,
@@ -344,5 +345,65 @@ describe("successful run handoff decision", () => {
     expect(isSuccessfulRunHandoffRequiredNoticeBody("## Successful run missing issue disposition\n\nold body")).toBe(true);
     expect(isSuccessfulRunHandoffRequiredNoticeBody("## This issue still needs a next step\n\nold body")).toBe(true);
     expect(isSuccessfulRunHandoffRequiredNoticeBody("Unrelated comment")).toBe(false);
+  });
+});
+
+describe("deriveTerminalContractDisposition (BEB-1114 native finalization)", () => {
+  const contract = (fields: string) =>
+    `Here is the structured terminal result per the RESULT-CONTRACT:\n\n---\n\n${fields}`;
+
+  it("derives done from a contract with no blockers and no approval", () => {
+    const d = deriveTerminalContractDisposition([
+      { id: "c1", body: contract("**summary**: Work complete.\n\n**blockers**: None\n\n**approvalNeeded**: false") },
+    ]);
+    expect(d).toEqual({ status: "done", commentId: "c1" });
+  });
+
+  it("derives in_review when approval is genuinely required", () => {
+    const d = deriveTerminalContractDisposition([
+      { id: "c2", body: contract("**summary**: Draft ready.\n\n**blockers**: none\n\n**approvalNeeded**: true — owner must sign off") },
+    ]);
+    expect(d).toEqual({ status: "in_review", commentId: "c2" });
+  });
+
+  it("refuses to auto-finalize when the contract declares a blocker", () => {
+    const d = deriveTerminalContractDisposition([
+      { id: "c3", body: contract("**summary**: Partial.\n\n**blockers**:\n- Gmail authentication expired") },
+    ]);
+    expect(d).toBeNull();
+  });
+
+  it("ignores comments without a contract marker or parseable summary", () => {
+    expect(deriveTerminalContractDisposition([{ id: "c4", body: "just a progress note" }])).toBeNull();
+    expect(
+      deriveTerminalContractDisposition([{ id: "c5", body: "mentions RESULT-CONTRACT but has no fields" }]),
+    ).toBeNull();
+  });
+
+  it("uses the newest qualifying comment", () => {
+    const d = deriveTerminalContractDisposition([
+      { id: "new", body: contract("**summary**: Final state.\n\n**blockers**: None") },
+      { id: "old", body: contract("**summary**: Earlier state.\n\n**blockers**: None") },
+    ]);
+    expect(d?.commentId).toBe("new");
+  });
+});
+
+describe("decideSuccessfulRunHandoff applies a submitted terminal disposition", () => {
+  it("returns apply_disposition instead of enqueueing a corrective wake", () => {
+    const decision = decide({
+      terminalContractDisposition: { status: "done", commentId: "c-final" },
+    });
+    expect(decision).toEqual({
+      kind: "apply_disposition",
+      status: "done",
+      commentId: "c-final",
+      reason: "run submitted a terminal result contract with no blockers",
+    });
+  });
+
+  it("still enqueues the corrective wake when no contract disposition exists", () => {
+    const decision = decide({ terminalContractDisposition: null });
+    expect(decision.kind).toBe("enqueue");
   });
 });
