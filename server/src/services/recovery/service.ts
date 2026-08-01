@@ -2708,10 +2708,18 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
     });
     const blockerIds = await existingUnresolvedBlockerIssueIds(input.issue.companyId, input.issue.id);
+    // For the successful-run missing-disposition case the origin agent already did the work and
+    // only needs to record a disposition. Reassigning the issue to the recovery owner (manager/exec)
+    // would lock the origin agent out of its own issue (allow_self is the only mutation grant), so we
+    // keep the origin assignee while still opening the recovery action and posting the exhausted notice.
+    // Genuine runtime/adapter failure escalations keep the historical reassignment behavior.
+    const preserveOriginAssignee = input.recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON;
     const updated = await issuesSvc.update(input.issue.id, {
       status: "blocked",
       blockedByIssueIds: blockerIds,
-      assigneeAgentId: recoveryAction.ownerAgentId ?? input.issue.assigneeAgentId,
+      assigneeAgentId: preserveOriginAssignee
+        ? input.issue.assigneeAgentId
+        : recoveryAction.ownerAgentId ?? input.issue.assigneeAgentId,
     });
     if (!updated) return null;
 
@@ -2830,7 +2838,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       recoveryCause,
     });
 
-    if (recoveryAction.ownerAgentId && recoveryAction.ownerAgentId === input.issue.assigneeAgentId) {
+    if (!preserveOriginAssignee && recoveryAction.ownerAgentId && recoveryAction.ownerAgentId === input.issue.assigneeAgentId) {
       const [currentIssue] = await db
         .select({
           status: issues.status,
