@@ -1567,6 +1567,18 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "patch",
+  path: "/api/issues/{id}/status",
+  tags: ["issues"],
+  summary: "Update an issue status (tolerant alias for PATCH /issues/{id})",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(updateIssueSchema.partial()),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "delete",
   path: "/api/issues/{id}",
   tags: ["issues"],
@@ -5034,6 +5046,14 @@ registerCurrentRoute({
   path: "/api/issues/{id}/recovery-actions/resolve",
   tags: ["issues"],
   summary: "Resolve an issue recovery action",
+  body: resolveIssueRecoveryActionSchema,
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/recovery-actions/{id}/resolve",
+  tags: ["issues"],
+  summary: "Resolve a recovery action by id (tolerant alias)",
   body: resolveIssueRecoveryActionSchema,
 });
 
