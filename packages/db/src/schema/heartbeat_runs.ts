@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { type AnyPgColumn, pgTable, uuid, text, timestamp, jsonb, index, integer, bigint, boolean } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { agents } from "./agents.js";
@@ -87,6 +88,17 @@ export const heartbeatRuns = pgTable(
     companyCreatedAtDescIdx: index("heartbeat_runs_company_created_at_desc_idx").on(
       table.companyId,
       table.createdAt.desc(),
+    ),
+    // Expression indexes on the JSONB context snapshot. Active-run lookups
+    // (recovery service `hasActiveRunForIssueId`) filter on
+    // context_snapshot->>'issueId' OR ->>'taskId'; without these, every lookup
+    // sequentially scans and de-TOASTs the full heartbeat_runs table. Both are
+    // required so a BitmapOr can use an index for each side of the OR.
+    contextIssueIdIdx: index("heartbeat_runs_context_issue_id_idx").on(
+      sql`((${table.contextSnapshot}->>'issueId'))`,
+    ),
+    contextTaskIdIdx: index("heartbeat_runs_context_task_id_idx").on(
+      sql`((${table.contextSnapshot}->>'taskId'))`,
     ),
   }),
 );
